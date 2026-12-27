@@ -1,14 +1,11 @@
 /*
  * FrameDock TV — phone.
- * Talks to the TV launcher through the TV's secret ntfy.sh topic:
- *   phone → TV : https://ntfy.sh/<topic>       JSON commands {fd:1, cmd:…} or plain text
- *   TV → phone : https://ntfy.sh/<topic>-tv    the TV's state (what is on screen, installed apps, playlists)
- * The topic arrives once in the QR link (#t=…), is kept on the phone, and is removed from the address bar.
- * Playlist links never travel through ntfy (Xtream links contain passwords): playlists open on the TV.
+ * Talks to the TV launcher straight over Wi-Fi (WebRTC). The link handshake, and commands while there is no
+ * direct link, go through the encrypted mailbox in js/fd-signal.js; its key comes from the QR code on the TV.
+ * Playlist links and the Claude key never go through the mailbox by themselves: only over the direct link.
  */
 (function () {
   'use strict';
-  var NTFY = 'https://ntfy.sh/';
   var $ = function (id) { return document.getElementById(id); };
   var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); };
 
@@ -24,9 +21,8 @@
     var el = $('toast'); el.textContent = t; el.classList.add('on');
     clearTimeout(toast.h); toast.h = setTimeout(function () { el.classList.remove('on'); }, 2200);
   }
-  function pdiag(o) { var on = false; try { on = localStorage.getItem('fd_diag') === '1'; } catch (e) {} if (!topic || !on) return; o.pdiag = 1; o.at = Date.now(); fetch(NTFY + topic + '-tv', { method: 'POST', body: JSON.stringify(o) }).catch(function () {}); }
-  // Everything goes over the direct Wi-Fi link to the TV when it is up. The ntfy.sh relay allows only
-  // 250 messages a day for the whole home address: it carries the link handshake, and the rest only as a fallback.
+  function pdiag(o) { var on = false; try { on = localStorage.getItem('fd_diag') === '1'; } catch (e) {} if (on) console.log('pdiag', o); }
+  // Over the direct Wi-Fi link when it is up, else through the encrypted mailbox.
   var lastRelaySync = 0;
   function send(body, silent) {
     if (!topic) { if (!silent) toast('Scan the QR code on the TV first'); return Promise.resolve(); }
@@ -36,29 +32,24 @@
       var direct = typeof body === 'string' ? msg({ t: 'cmd-text', s: body }) : msg({ t: 'cmd', c: Object.assign({ fd: 1 }, body) });
       if (direct) return Promise.resolve();
       if (typeof body === 'object' && body.cmd === 'sync') {
-        if (Date.now() - lastRelaySync < 600000) return Promise.resolve();   // state over the relay: at most every 10 min
+        if (Date.now() - lastRelaySync < 10000) return Promise.resolve();
         lastRelaySync = Date.now();
       }
     }
     var payload = typeof body === 'string' ? body : JSON.stringify(Object.assign({ fd: 1 }, body));
-    return fetch(NTFY + topic, { method: 'POST', body: payload }).then(function (r) {
-      if (r.status === 429 && !silent) toast('The relay limit is used up for today: connect over Wi-Fi (Touch tab)');
-    }).catch(function () { if (!silent) toast('No connection'); });
+    return FDSignal.send(payload).then(function (ok) { if (!ok && !silent) toast('No connection'); return ok; });
   }
 
   // ---------------------------------------------------------------- state from the TV
   function listen() {
     if (!topic) return;
-    var es = new EventSource(NTFY + topic + '-tv/sse?since=latest');
-    es.onmessage = function (ev) {
-      var msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
-      if (msg.event !== 'message' || !msg.message) return;
-      var st; try { st = JSON.parse(msg.message); } catch (e) { return; }
+    FDSignal.start(topic, 'phone', function (text) {
+      var st; try { st = JSON.parse(text); } catch (e) { return; }
       if (!st || st.fd !== 1) return;
       if (st.rtc) { onRtc(st); return; }
       if (st.claude === 'answer') { onAnswer(st.s, st.voice); return; }   // Claude's answer when there is no direct link                            // touchpad handshake answer, not the TV state
       applyState(st);
-    };
+    });
   }
   function applyState(st) {
     tvState = st; lastStateAt = Date.now();
@@ -240,10 +231,6 @@
     if (!topic) { touchStatus('Scan the QR code on the TV first'); return; }
     if (rtc.state === 'open' || rtc.state === 'connecting') return;
     if (!window.RTCPeerConnection) { touchStatus('This browser cannot connect directly'); return; }
-    // every attempt costs two relay messages: at most 6 an hour
-    var now = Date.now(); rtc.tries = (rtc.tries || []).filter(function (t) { return now - t < 3600000; });
-    if (rtc.tries.length >= 6) { touchStatus('Waiting a little before reconnecting'); return; }
-    rtc.tries.push(now);
     rtcClose();
     rtc.state = 'connecting'; touchStatus('Connecting to the TV…');
     var pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
@@ -289,6 +276,7 @@
   }
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) return;
+    FDSignal.wake();
     if (rtc.state === 'open' && Date.now() - rtc.lastPong > 8000) { rtcClose(); rtcConnect(); }
     else if (rtc.state === 'idle') rtcConnect();
   });
@@ -514,7 +502,7 @@
   });
   $('send-btn').addEventListener('click', function () {
     var t = $('send-text').value.trim(); if (!t) return;
-    send(t).then(function () { $('send-msg').textContent = 'Sent ✓'; $('send-text').value = ''; setTimeout(function () { $('send-msg').textContent = ''; }, 2500); });
+    send(t).then(function (ok) { if (ok === false) { $('send-msg').textContent = 'Not sent: no connection'; return; } $('send-msg').textContent = 'Sent ✓'; $('send-text').value = ''; setTimeout(function () { $('send-msg').textContent = ''; }, 2500); });
   });
   document.querySelector('.dock').addEventListener('click', function (e) {
     var b = e.target.closest('button'); if (!b) return;
@@ -550,7 +538,6 @@
   $('pair').hidden = !!topic;
   renderNow(); renderHome(); renderLink();
   listen();
-  // ntfy.sh has a daily message limit per home address: ask for the state rarely, over the direct link when there is one.
   function sync() { send({ cmd: 'sync' }, true); }
   sync();
   rtcConnect();                                                         // the direct link from the start, not only on Touch
